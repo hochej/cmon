@@ -32,7 +32,7 @@ use crate::tui::app::App;
 use crate::tui::runtime::{
     FetcherThrottle, TuiRuntime, create_channels, run_event_loop, spawn_animation_tick,
     spawn_fairshare_fetcher, spawn_input_task, spawn_job_fetcher, spawn_node_fetcher,
-    spawn_scheduler_stats_fetcher, spawn_throttle_decay,
+    spawn_personal_eta_fetcher, spawn_scheduler_stats_fetcher, spawn_throttle_decay,
 };
 
 /// Terminal capability requirements for TUI mode
@@ -157,6 +157,14 @@ pub async fn run_tui() -> Result<()> {
         data_tx.clone(),
         runtime.cancel_token(),
         throttle.clone(),
+        slurm_bin_path.clone(),
+    ));
+
+    runtime.track(spawn_personal_eta_fetcher(
+        data_tx.clone(),
+        runtime.cancel_token(),
+        throttle.clone(),
+        app.username.clone(),
         slurm_bin_path,
     ));
 

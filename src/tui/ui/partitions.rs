@@ -126,7 +126,10 @@ fn render_partition_card(
         mem_bar,
         Span::raw(format!(" {:>5.1}%", mem_util)),
         Span::styled(
-            format!("  {}", format_memory(partition.allocated_memory_mb, partition.total_memory_mb)),
+            format!(
+                "  {}",
+                format_memory(partition.allocated_memory_mb, partition.total_memory_mb)
+            ),
             Style::default().fg(theme.border),
         ),
     ]));

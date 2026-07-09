@@ -31,6 +31,7 @@ const DEFAULT_JOBS_INTERVAL: Duration = Duration::from_secs(5);
 const DEFAULT_NODES_INTERVAL: Duration = Duration::from_secs(10);
 const DEFAULT_FAIRSHARE_INTERVAL: Duration = Duration::from_secs(60);
 const DEFAULT_SCHEDULER_STATS_INTERVAL: Duration = Duration::from_secs(30);
+const DEFAULT_PERSONAL_ETA_INTERVAL: Duration = Duration::from_secs(20);
 const ANIMATION_TICK_INTERVAL: Duration = Duration::from_millis(200);
 
 /// Idle detection threshold (30 seconds)
@@ -495,6 +496,60 @@ async fn fetch_and_send_scheduler_stats(
         throttle,
         DataSource::SchedulerStats,
         DataEvent::SchedulerStatsUpdated,
+    );
+}
+
+/// Spawn the personal ETA fetcher task
+///
+/// Fetches estimated start times for the current user's pending jobs only
+/// (bounded, cheap set), using Slurm's backfill scheduler with a queue-position
+/// fallback. Runs on its own interval since `squeue --start` is more expensive
+/// than a plain `squeue` query.
+pub fn spawn_personal_eta_fetcher(
+    tx: mpsc::Sender<DataEvent>,
+    cancel: CancellationToken,
+    throttle: Arc<FetcherThrottle>,
+    username: String,
+    slurm_bin_path: Option<std::path::PathBuf>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let slurm = SlurmInterface::with_config(slurm_bin_path.as_deref());
+
+        // Initial fetch immediately
+        fetch_and_send_personal_eta(&slurm, &tx, &throttle, &username).await;
+
+        loop {
+            let multiplier = throttle.get_multiplier();
+            let current_interval =
+                Duration::from_secs_f32(DEFAULT_PERSONAL_ETA_INTERVAL.as_secs_f32() * multiplier);
+
+            tokio::select! {
+                _ = cancel.cancelled() => break,
+                _ = tokio::time::sleep(current_interval) => {
+                    fetch_and_send_personal_eta(&slurm, &tx, &throttle, &username).await;
+                }
+            }
+        }
+    })
+}
+
+async fn fetch_and_send_personal_eta(
+    slurm: &SlurmInterface,
+    tx: &mpsc::Sender<DataEvent>,
+    throttle: &FetcherThrottle,
+    username: &str,
+) {
+    let slurm_clone = slurm.clone();
+    let username_owned = username.to_string();
+    let result =
+        tokio::task::spawn_blocking(move || slurm_clone.get_personal_etas(&username_owned)).await;
+
+    handle_fetch_result(
+        result,
+        tx,
+        throttle,
+        DataSource::PersonalEta,
+        DataEvent::PersonalEtaUpdated,
     );
 }
 

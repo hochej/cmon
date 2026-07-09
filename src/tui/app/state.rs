@@ -7,10 +7,12 @@
 //! - Data caching with staleness tracking (DataCache)
 //! - Feedback state for errors and notifications
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
-use crate::models::{FlatFairshareRow, NodeInfo, SchedulerStats, SshareEntry, TuiConfig};
+use crate::models::{
+    EtaEstimate, FlatFairshareRow, NodeInfo, SchedulerStats, SshareEntry, TuiConfig,
+};
 
 use super::filter::job_matches_filter;
 use super::types::{DataSlice, PartitionStatus, TuiJobInfo};
@@ -618,6 +620,9 @@ pub struct DataCache {
     pub fairshare_tree: Vec<FlatFairshareRow>,
     pub scheduler_stats: Option<SchedulerStats>,
 
+    /// Estimated start times for the current user's pending jobs, keyed by job ID
+    pub personal_etas: HashMap<u64, EtaEstimate>,
+
     /// Persistent filter state (survives modal close)
     pub active_filter: Option<ActiveFilter>,
 }
@@ -632,6 +637,7 @@ impl DataCache {
             fairshare: DataSlice::new(Duration::from_secs(config.refresh.fairshare_interval * 3)),
             fairshare_tree: Vec::new(),
             scheduler_stats: None,
+            personal_etas: HashMap::new(),
             active_filter: None,
         }
     }
@@ -748,8 +754,10 @@ mod tests {
 
     #[test]
     fn test_list_state_navigation() {
-        let mut state = ListState::default();
-        state.visible_count = 10;
+        let mut state = ListState {
+            visible_count: 10,
+            ..Default::default()
+        };
 
         state.move_down(5);
         assert_eq!(state.selected, 1);

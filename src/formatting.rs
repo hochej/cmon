@@ -52,6 +52,50 @@ pub fn truncate_string(s: &str, max_len: usize) -> String {
     }
 }
 
+/// Wrap text to a maximum line width, breaking on word boundaries.
+///
+/// A single word longer than `max_width` is placed on its own line unbroken
+/// (never split mid-word). Used for free-form text inside fixed-width boxes.
+///
+/// # Examples
+/// ```
+/// use cmon::formatting::wrap_text;
+/// assert_eq!(wrap_text("one two three", 7), vec!["one two", "three"]);
+/// assert_eq!(wrap_text("short", 20), vec!["short"]);
+/// ```
+#[must_use]
+pub fn wrap_text(text: &str, max_width: usize) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut current = String::new();
+
+    for word in text.split_whitespace() {
+        let candidate_len = if current.is_empty() {
+            word.chars().count()
+        } else {
+            current.chars().count() + 1 + word.chars().count()
+        };
+
+        if candidate_len > max_width && !current.is_empty() {
+            lines.push(std::mem::take(&mut current));
+        }
+
+        if !current.is_empty() {
+            current.push(' ');
+        }
+        current.push_str(word);
+    }
+
+    if !current.is_empty() {
+        lines.push(current);
+    }
+
+    if lines.is_empty() {
+        lines.push(String::new());
+    }
+
+    lines
+}
+
 /// Truncate a path, keeping the end visible (opposite of truncate_string).
 ///
 /// Useful for file paths where the filename is more important than the directory prefix.
@@ -225,7 +269,11 @@ pub fn format_bytes(bytes: u64) -> String {
 /// ```
 #[must_use]
 pub fn format_memory(allocated_mb: u64, total_mb: u64) -> String {
-    format!("{}/{}", format_bytes_mb(allocated_mb), format_bytes_mb(total_mb))
+    format!(
+        "{}/{}",
+        format_bytes_mb(allocated_mb),
+        format_bytes_mb(total_mb)
+    )
 }
 
 /// Compute utilization as a percentage from allocated and total values.
@@ -237,6 +285,92 @@ pub fn utilization_percent(allocated: u64, total: u64) -> f64 {
         0.0
     } else {
         allocated as f64 / total as f64 * 100.0
+    }
+}
+
+/// Format a target time as a short relative estimate (e.g. "soon", "~2h", "~3d").
+///
+/// Used for compact table columns. Returns "soon" once the target time has passed
+/// (the backfill estimate is stale but the job should start imminently).
+#[must_use]
+pub fn format_relative_eta(target: chrono::DateTime<chrono::Utc>) -> String {
+    let seconds = (target - chrono::Utc::now()).num_seconds();
+    if seconds <= 0 {
+        "soon".to_string()
+    } else {
+        format!("~{}", format_duration_human(seconds as u64))
+    }
+}
+
+/// Format an [`crate::models::EtaEstimate`] as a short table-column string.
+///
+/// Prefers Slurm's backfill estimate; falls back to priority rank, then "N/A".
+/// Used where a single combined column is shown (e.g. the TUI Personal view).
+#[must_use]
+pub fn eta_short_display(eta: &crate::models::EtaEstimate) -> String {
+    if let Some(dt) = eta.scheduled {
+        format_relative_eta(dt)
+    } else if let Some(pos) = &eta.queue_position {
+        format!("#{}/{}", pos.rank, pos.total_pending)
+    } else {
+        "N/A".to_string()
+    }
+}
+
+/// Format just the backfill scheduled-start portion of an [`crate::models::EtaEstimate`].
+///
+/// Returns "-" if Slurm has no backfill estimate. Used where the priority rank
+/// is already shown in its own column, so the two aren't conflated.
+#[must_use]
+pub fn eta_scheduled_display(eta: &crate::models::EtaEstimate) -> String {
+    eta.scheduled
+        .map(format_relative_eta)
+        .unwrap_or_else(|| "-".to_string())
+}
+
+/// Format just the queue-position portion of an [`crate::models::EtaEstimate`].
+///
+/// Returns "-" if no queue position could be determined.
+#[must_use]
+pub fn eta_rank_display(eta: &crate::models::EtaEstimate) -> String {
+    eta.queue_position
+        .as_ref()
+        .map(|pos| format!("#{}/{}", pos.rank, pos.total_pending))
+        .unwrap_or_else(|| "-".to_string())
+}
+
+/// Format an [`crate::models::EtaEstimate`] as a detailed, multi-line explanation.
+///
+/// Shows the backfill estimate and the priority rank together whenever both
+/// are available, since they answer different questions (when vs. how many
+/// jobs are ahead of you).
+#[must_use]
+pub fn eta_long_display(eta: &crate::models::EtaEstimate) -> String {
+    let mut lines = Vec::new();
+
+    if let Some(dt) = eta.scheduled {
+        lines.push(format!(
+            "Estimated start: {} ({})",
+            dt.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M:%S"),
+            format_relative_eta(dt)
+        ));
+    }
+
+    if let Some(pos) = &eta.queue_position {
+        lines.push(format!(
+            "Queue position: #{} of {} pending jobs in partition '{}'",
+            pos.rank, pos.total_pending, pos.partition
+        ));
+        lines.push(format!(
+            "Partition Utilization: {:.0}%",
+            pos.partition_cpu_utilization
+        ));
+    }
+
+    if lines.is_empty() {
+        "Unable to determine an estimated start time or queue position".to_string()
+    } else {
+        lines.join("\n")
     }
 }
 

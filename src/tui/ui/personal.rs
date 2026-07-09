@@ -5,7 +5,7 @@
 use ratatui::prelude::*;
 use ratatui::widgets::{Block, Borders, Cell, Paragraph, Row, Table};
 
-use crate::formatting::{format_duration_hms, truncate_string};
+use crate::formatting::{eta_short_display, format_duration_hms, truncate_string};
 use crate::tui::app::{App, PersonalPanel};
 use crate::tui::theme::Theme;
 
@@ -274,7 +274,13 @@ fn render_personal_jobs_panel(
                 PersonalPanel::Pending => {
                     let mut cells = common_cells;
                     cells.push(Cell::from(truncate_string(&job.state_reason, 12)));
-                    cells.push(Cell::from(job.estimated_start_display()));
+                    let est_start = app
+                        .data
+                        .personal_etas
+                        .get(&job.job_id.base_id.get())
+                        .map(eta_short_display)
+                        .unwrap_or_else(|| "N/A".to_string());
+                    cells.push(Cell::from(est_start));
                     Row::new(cells)
                 }
                 _ => return Row::new(common_cells),

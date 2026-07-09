@@ -1,8 +1,12 @@
 //! Display and formatting functions for cluster information
 
-use crate::formatting::{format_bytes, format_memory, truncate_path, truncate_string, utilization_percent};
+use crate::formatting::{
+    eta_long_display, eta_rank_display, eta_scheduled_display, format_bytes, format_memory,
+    truncate_path, truncate_string, utilization_percent, wrap_text,
+};
 use crate::models::{
-    ClusterStatus, JobHistoryInfo, JobInfo, NodeInfo, PersonalSummary, format_duration_seconds,
+    ClusterStatus, EtaEstimate, JobHistoryInfo, JobInfo, NodeInfo, PersonalSummary,
+    format_duration_seconds,
 };
 use crate::slurm::{shorten_node_list, shorten_node_name};
 use crate::utils::find_partition_key;
@@ -437,6 +441,110 @@ pub fn format_jobs(jobs: &[JobInfo], show_all: bool, node_prefix_strip: &str) ->
     build_styled_table(rows, 200)
 }
 
+/// Format the `cmon eta` output for a pending job.
+pub fn format_eta(job: &JobInfo, eta: &EtaEstimate) -> String {
+    let mut output = String::new();
+    output.push_str(&format!("\n{}\n", box_top(" Estimated Start ").blue()));
+    output.push_str(&format!("{}\n", box_empty().blue()));
+
+    let header = format!(
+        "  {} {} ({})",
+        "Job:".bold(),
+        job.job_id.to_string().cyan(),
+        truncate_string(&job.name, 40)
+    );
+    output.push_str(&format!("{}\n", pad_line(&header)));
+
+    let info = format!(
+        "  {} {}   {} {}",
+        "Partition:".bold(),
+        job.partition,
+        "State:".bold(),
+        format_job_state(job)
+    );
+    output.push_str(&format!("{}\n", pad_line(&info)));
+
+    let reason = format!("  {} {}", "Reason:".bold(), format_state_reason(job));
+    output.push_str(&format!("{}\n", pad_line(&reason)));
+
+    output.push_str(&format!("{}\n", box_empty().blue()));
+
+    for line in eta_long_display(eta).lines() {
+        for wrapped in wrap_text(line, BOX_WIDTH - 2) {
+            output.push_str(&format!("{}\n", pad_line(&format!("  {}", wrapped))));
+        }
+    }
+
+    output.push_str(&format!("{}\n", box_empty().blue()));
+    output.push_str(&format!("{}\n", box_bottom().blue()));
+
+    output
+}
+
+/// Format the `cmon eta` output for a job that is not currently pending
+/// (already running, completed, or otherwise not queued).
+pub fn format_eta_not_pending(job: &JobInfo) -> String {
+    format!(
+        "Job {} is not pending (current state: {}) - no start estimate applies",
+        job.job_id,
+        job.primary_state()
+    )
+}
+
+#[derive(Tabled)]
+struct PendingJobRow {
+    #[tabled(rename = "JobID")]
+    job_id: String,
+
+    #[tabled(rename = "Name")]
+    name: String,
+
+    #[tabled(rename = "Partition")]
+    partition: String,
+
+    #[tabled(rename = "Reason")]
+    reason: String,
+
+    #[tabled(rename = "Queue Rank")]
+    rank: String,
+
+    #[tabled(rename = "Est. Start")]
+    est_start: String,
+}
+
+/// Format a table of pending jobs with "Queue Rank" and "Est. Start" columns,
+/// populated from `etas` (see [`crate::slurm::SlurmInterface::get_personal_etas`]).
+///
+/// Jobs with no entry in `etas` show "N/A" in both columns.
+pub fn format_pending_jobs(jobs: &[JobInfo], etas: &HashMap<u64, EtaEstimate>) -> String {
+    let pending: Vec<&JobInfo> = jobs.iter().filter(|j| j.is_pending()).collect();
+
+    if pending.is_empty() {
+        return "No pending jobs".yellow().to_string();
+    }
+
+    let rows: Vec<PendingJobRow> = pending
+        .iter()
+        .map(|job| {
+            let eta = etas.get(&job.job_id);
+            PendingJobRow {
+                job_id: job.job_id.to_string(),
+                name: truncate_string(&job.name, 30),
+                partition: job.partition.clone(),
+                reason: format_state_reason(job),
+                rank: eta
+                    .map(eta_rank_display)
+                    .unwrap_or_else(|| "N/A".to_string()),
+                est_start: eta
+                    .map(eta_scheduled_display)
+                    .unwrap_or_else(|| "N/A".to_string()),
+            }
+        })
+        .collect();
+
+    build_styled_table(rows, 200)
+}
+
 /// Format cluster status display
 ///
 /// # Arguments
@@ -701,7 +809,11 @@ fn create_bar(utilization: f64) -> String {
 }
 
 /// Format personal summary dashboard
-pub fn format_personal_summary(summary: &PersonalSummary, node_prefix_strip: &str) -> String {
+pub fn format_personal_summary(
+    summary: &PersonalSummary,
+    node_prefix_strip: &str,
+    pending_etas: &HashMap<u64, EtaEstimate>,
+) -> String {
     let mut output = String::new();
 
     // Header
@@ -811,11 +923,22 @@ pub fn format_personal_summary(summary: &PersonalSummary, node_prefix_strip: &st
     output.push_str(&format!("{}\n", box_empty().blue()));
     output.push_str(&format!("{}\n", box_bottom().blue()));
 
-    // Current jobs table (if any)
-    if !summary.current_jobs.is_empty() {
+    // Running jobs table (if any)
+    if summary.current_jobs.iter().any(|j| j.is_running()) {
         output.push('\n');
-        output.push_str(&format!("{}\n", "Current Jobs:".bold()));
-        output.push_str(&format_jobs(&summary.current_jobs, true, node_prefix_strip));
+        output.push_str(&format!("{}\n", "Running Jobs:".bold()));
+        output.push_str(&format_jobs(
+            &summary.current_jobs,
+            false,
+            node_prefix_strip,
+        ));
+    }
+
+    // Pending jobs table (if any), with Est. Start column
+    if summary.current_jobs.iter().any(|j| j.is_pending()) {
+        output.push('\n');
+        output.push_str(&format!("{}\n", "Pending Jobs:".bold()));
+        output.push_str(&format_pending_jobs(&summary.current_jobs, pending_etas));
     }
 
     // Recent jobs table (limit to last 10)
@@ -1673,6 +1796,7 @@ fn pad_line_colored(content: &str, color: BoxColor) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::formatting::format_bytes_mb;
 
     #[test]
     fn test_format_bytes_mb() {

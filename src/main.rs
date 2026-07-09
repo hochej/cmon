@@ -124,6 +124,12 @@ enum Commands {
         job_id: u64,
     },
 
+    /// Show estimated start time for a pending job
+    Eta {
+        /// Job ID to inspect
+        job_id: u64,
+    },
+
     /// Show job history
     History {
         /// Number of days to look back (default: 7)
@@ -298,6 +304,10 @@ fn main() -> Result<()> {
         }
         Some(Commands::Job { job_id }) => {
             let output = handle_job_command(&slurm, job_id, node_prefix)?;
+            println!("{}", output);
+        }
+        Some(Commands::Eta { job_id }) => {
+            let output = handle_eta_command(&slurm, job_id)?;
             println!("{}", output);
         }
         Some(Commands::History {
@@ -571,9 +581,11 @@ fn handle_me_command(
     node_prefix_strip: &str,
 ) -> Result<String> {
     let summary = slurm.get_personal_summary(username)?;
+    let pending_etas = slurm.get_personal_etas(username)?;
     Ok(display::format_personal_summary(
         &summary,
         node_prefix_strip,
+        &pending_etas,
     ))
 }
 
@@ -584,6 +596,21 @@ fn handle_job_command(
 ) -> Result<String> {
     let job = slurm.get_job_details(job_id)?;
     Ok(display::format_job_details(&job, node_prefix_strip))
+}
+
+fn handle_eta_command(slurm: &SlurmInterface, job_id: u64) -> Result<String> {
+    let jobs = slurm.get_jobs(None, None, None, None, Some(&[job_id]))?;
+    let job = jobs
+        .into_iter()
+        .next()
+        .ok_or_else(|| anyhow::anyhow!("Job {} not found in the queue", job_id))?;
+
+    if !job.is_pending() {
+        return Ok(display::format_eta_not_pending(&job));
+    }
+
+    let eta = slurm.get_job_eta(job_id, &job.partition);
+    Ok(display::format_eta(&job, &eta))
 }
 
 fn handle_history_command(
@@ -625,7 +652,7 @@ fn handle_history_command(
     }
 
     // Sort by job_id descending (most recent first)
-    jobs.sort_by(|a, b| b.job_id.cmp(&a.job_id));
+    jobs.sort_by_key(|j| std::cmp::Reverse(j.job_id));
 
     // Limit results
     jobs.truncate(limit);

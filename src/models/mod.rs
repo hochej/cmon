@@ -5,6 +5,7 @@
 //! and configuration types.
 
 mod config;
+mod eta;
 mod fairshare;
 mod job;
 mod node;
@@ -18,6 +19,7 @@ pub use crate::formatting::format_duration_human as format_duration_seconds;
 
 // Re-export all public types from submodules
 pub use config::TuiConfig;
+pub use eta::{EtaEstimate, QueuePosition};
 pub use fairshare::{FairshareNode, FlatFairshareRow, SshareEntry, SshareResponse};
 pub use job::{JobHistoryInfo, JobInfo};
 pub use node::{NodeInfo, ReasonInfo};
@@ -374,7 +376,7 @@ mod tests {
         assert!(remaining.is_some());
         let remaining = remaining.unwrap();
         // Should have ~60 minutes remaining (allowing for test execution time)
-        assert!(remaining >= 58 && remaining <= 62);
+        assert!((58..=62).contains(&remaining));
     }
 
     #[test]

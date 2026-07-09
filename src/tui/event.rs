@@ -26,6 +26,7 @@ pub enum DataSource {
     Nodes,
     Fairshare,
     SchedulerStats,
+    PersonalEta,
 }
 
 impl std::fmt::Display for DataSource {
@@ -35,6 +36,7 @@ impl std::fmt::Display for DataSource {
             DataSource::Nodes => write!(f, "nodes"),
             DataSource::Fairshare => write!(f, "fairshare"),
             DataSource::SchedulerStats => write!(f, "scheduler"),
+            DataSource::PersonalEta => write!(f, "personal eta"),
         }
     }
 }
@@ -56,6 +58,9 @@ pub enum DataEvent {
 
     /// Scheduler stats updated (Phase 4)
     SchedulerStatsUpdated(crate::models::SchedulerStats),
+
+    /// Estimated start times for the current user's pending jobs updated
+    PersonalEtaUpdated(std::collections::HashMap<u64, crate::models::EtaEstimate>),
 
     /// Fetch error from a data source
     FetchError { source: DataSource, error: String },

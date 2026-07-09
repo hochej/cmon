@@ -25,13 +25,13 @@ mod tests {
 
     #[test]
     fn test_find_partition_key_exact_match() {
-        let keys = vec!["cpu".to_string(), "gpu".to_string()];
+        let keys = ["cpu".to_string(), "gpu".to_string()];
         assert_eq!(find_partition_key(keys.iter(), "cpu"), Some(&keys[0]));
     }
 
     #[test]
     fn test_find_partition_key_case_insensitive() {
-        let keys = vec!["CPU".to_string(), "GPU".to_string()];
+        let keys = ["CPU".to_string(), "GPU".to_string()];
         assert_eq!(find_partition_key(keys.iter(), "cpu"), Some(&keys[0]));
         assert_eq!(find_partition_key(keys.iter(), "Cpu"), Some(&keys[0]));
         assert_eq!(find_partition_key(keys.iter(), "GPU"), Some(&keys[1]));
@@ -39,7 +39,7 @@ mod tests {
 
     #[test]
     fn test_find_partition_key_not_found() {
-        let keys = vec!["cpu".to_string(), "gpu".to_string()];
+        let keys = ["cpu".to_string(), "gpu".to_string()];
         assert_eq!(find_partition_key(keys.iter(), "fat"), None);
     }
 

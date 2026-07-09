@@ -336,7 +336,7 @@ mod tests {
     #[test]
     fn test_export_items_reference() {
         // Test that blanket implementation for &T works
-        let items = vec![TestItem {
+        let items = [TestItem {
             name: "a".to_string(),
             value: 10,
         }];

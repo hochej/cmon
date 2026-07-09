@@ -5,10 +5,12 @@
 //! JSON parsing, and error handling.
 
 use crate::models::{
-    ClusterStatus, JobHistoryInfo, JobInfo, NodeInfo, PersonalSummary, SacctResponse,
-    SchedulerStats, SinfoResponse, SlurmResponse, SqueueResponse, SshareEntry, SshareResponse,
+    ClusterStatus, EtaEstimate, JobHistoryInfo, JobInfo, NodeInfo, PersonalSummary, QueuePosition,
+    SacctResponse, SchedulerStats, SinfoResponse, SlurmResponse, SqueueResponse, SshareEntry,
+    SshareResponse,
 };
 use anyhow::{Context, Result};
+use chrono::DateTime;
 use serde::de::DeserializeOwned;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -928,14 +930,34 @@ impl SlurmInterface {
         }
     }
 
+    /// Parse a `squeue --start` time field (e.g. "2025-11-27T16:30:00") into a Unix timestamp.
+    ///
+    /// Returns `None` for unset/unknown values or values that fail to parse.
+    fn parse_squeue_start_time(raw: &str) -> Option<i64> {
+        use chrono::TimeZone;
+
+        let raw = raw.trim();
+        if raw.is_empty() || raw == "N/A" || raw == "Unknown" {
+            return None;
+        }
+        // squeue's %S prints in the local (system) timezone, not UTC.
+        chrono::NaiveDateTime::parse_from_str(raw, "%Y-%m-%dT%H:%M:%S")
+            .ok()
+            .and_then(|naive| chrono::Local.from_local_datetime(&naive).single())
+            .map(|dt| dt.timestamp())
+    }
+
     /// Get estimated start time for a pending job using squeue --start
+    ///
+    /// This triggers Slurm's backfill scheduler to compute a projection for this
+    /// specific job, so it should be used sparingly (one job at a time). For
+    /// multiple jobs, prefer [`Self::get_estimated_starts`].
     ///
     /// # Arguments
     /// * `job_id` - The job ID to get start estimate for
     ///
     /// # Returns
     /// Optional estimated start time as Unix timestamp
-    #[allow(dead_code)]
     pub fn get_estimated_start(&self, job_id: u64) -> Option<i64> {
         let squeue_path = self.slurm_bin_path.join("squeue");
         let output = match Command::new(&squeue_path)
@@ -969,25 +991,195 @@ impl SlurmInterface {
         }
 
         let stdout = String::from_utf8_lossy(&output.stdout);
-        let line = stdout.trim();
+        let start = Self::parse_squeue_start_time(stdout.trim());
+        if start.is_none() {
+            tracing::debug!(job_id = job_id, raw_value = %stdout.trim(), "No usable estimated start time");
+        }
+        start
+    }
 
-        if line.is_empty() || line == "N/A" || line == "Unknown" {
-            return None;
+    /// Get estimated start times for multiple pending jobs in a single `squeue --start` call.
+    ///
+    /// Jobs with no usable estimate (unset, unknown, or unparsable) are simply
+    /// absent from the returned map.
+    pub fn get_estimated_starts(&self, job_ids: &[u64]) -> HashMap<u64, i64> {
+        let mut result = HashMap::new();
+        if job_ids.is_empty() {
+            return result;
         }
 
-        // Parse date format like "2025-11-27T16:30:00"
-        match chrono::NaiveDateTime::parse_from_str(line, "%Y-%m-%dT%H:%M:%S") {
-            Ok(dt) => Some(dt.and_utc().timestamp()),
+        let squeue_path = self.slurm_bin_path.join("squeue");
+        let ids = job_ids
+            .iter()
+            .map(u64::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+
+        let output = match Command::new(&squeue_path)
+            .arg("--start")
+            .arg("-j")
+            .arg(&ids)
+            .arg("--noheader")
+            .arg("-o")
+            .arg("%i|%S")
+            .output()
+        {
+            Ok(output) => output,
             Err(e) => {
-                tracing::debug!(
-                    job_id = job_id,
-                    raw_value = line,
-                    error = %e,
-                    "Failed to parse estimated start time"
-                );
-                None
+                tracing::debug!(error = %e, "Failed to execute squeue --start (batch) command");
+                return result;
+            }
+        };
+
+        if !output.status.success() {
+            tracing::debug!(
+                exit_code = ?output.status.code(),
+                stderr = %String::from_utf8_lossy(&output.stderr),
+                "squeue --start (batch) command failed"
+            );
+            return result;
+        }
+
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        for line in stdout.lines() {
+            let Some((id_str, time_str)) = line.split_once('|') else {
+                continue;
+            };
+            let Ok(job_id) = id_str.trim().parse::<u64>() else {
+                continue;
+            };
+            if let Some(start) = Self::parse_squeue_start_time(time_str) {
+                result.insert(job_id, start);
             }
         }
+
+        result
+    }
+
+    /// Get pending job IDs in a partition, ranked by priority (highest first).
+    fn ranked_pending_job_ids(&self, partition: &str) -> Result<Vec<u64>> {
+        let partitions = vec![partition.to_string()];
+        let pending_states = vec!["PENDING".to_string()];
+        let mut pending =
+            self.get_jobs(None, None, Some(&partitions), Some(&pending_states), None)?;
+        pending.sort_by_key(|j| std::cmp::Reverse(j.priority.number()));
+        Ok(pending.into_iter().map(|j| j.job_id).collect())
+    }
+
+    /// Get current CPU utilization for a partition, as a percentage.
+    fn partition_cpu_utilization(&self, partition: &str) -> Result<f64> {
+        let nodes = self.get_nodes(Some(partition), None, None, false)?;
+        let total_cpus: u32 = nodes.iter().map(|n| n.cpus.total).sum();
+        let allocated_cpus: u32 = nodes.iter().map(|n| n.cpus.allocated).sum();
+        Ok(crate::formatting::utilization_percent(
+            allocated_cpus as u64,
+            total_cpus as u64,
+        ))
+    }
+
+    /// Get a pending job's rank (by priority) among pending jobs in its partition,
+    /// along with the partition's current CPU utilization.
+    ///
+    /// Used as a fallback when Slurm's backfill scheduler cannot provide a
+    /// concrete estimated start time (see [`Self::get_estimated_start`]).
+    ///
+    /// Returns `None` if the job is not found among the partition's pending jobs.
+    pub fn get_queue_position(
+        &self,
+        job_id: u64,
+        partition: &str,
+    ) -> Result<Option<QueuePosition>> {
+        let ranked = self.ranked_pending_job_ids(partition)?;
+        let Some(rank) = ranked
+            .iter()
+            .position(|&id| id == job_id)
+            .map(|idx| idx + 1)
+        else {
+            return Ok(None);
+        };
+        let partition_cpu_utilization = self.partition_cpu_utilization(partition)?;
+
+        Ok(Some(QueuePosition {
+            rank,
+            total_pending: ranked.len(),
+            partition: partition.to_string(),
+            partition_cpu_utilization,
+        }))
+    }
+
+    /// Get the best-effort estimated start for a single pending job: Slurm's own
+    /// backfill estimate (if available) together with its priority rank within
+    /// the partition's pending jobs (always computed, since it answers a
+    /// different question than "when" - "how many jobs are ahead of me").
+    pub fn get_job_eta(&self, job_id: u64, partition: &str) -> EtaEstimate {
+        let scheduled = self
+            .get_estimated_start(job_id)
+            .and_then(|ts| DateTime::from_timestamp(ts, 0));
+        let queue_position = self.get_queue_position(job_id, partition).ok().flatten();
+
+        EtaEstimate {
+            scheduled,
+            queue_position,
+        }
+    }
+
+    /// Get estimated start times for all of a user's currently pending jobs.
+    ///
+    /// Fetches backfill estimates for all pending jobs in a single batched
+    /// `squeue --start` call, and queue-position ranks grouped per-partition
+    /// (one ranked-list + utilization lookup per distinct partition, shared
+    /// across all of the user's jobs in that partition).
+    pub fn get_personal_etas(&self, username: &str) -> Result<HashMap<u64, EtaEstimate>> {
+        let users = vec![username.to_string()];
+        let pending_states = vec!["PENDING".to_string()];
+        let my_pending = self.get_jobs(Some(&users), None, None, Some(&pending_states), None)?;
+
+        let mut etas = HashMap::new();
+        if my_pending.is_empty() {
+            return Ok(etas);
+        }
+
+        let job_ids: Vec<u64> = my_pending.iter().map(|j| j.job_id).collect();
+        let backfill = self.get_estimated_starts(&job_ids);
+
+        let mut by_partition: HashMap<String, Vec<u64>> = HashMap::new();
+        for job in &my_pending {
+            by_partition
+                .entry(job.partition.clone())
+                .or_default()
+                .push(job.job_id);
+        }
+
+        for (partition, job_ids) in by_partition {
+            let ranked = self.ranked_pending_job_ids(&partition).unwrap_or_default();
+            let utilization = self.partition_cpu_utilization(&partition).unwrap_or(0.0);
+
+            for job_id in job_ids {
+                let scheduled = backfill
+                    .get(&job_id)
+                    .and_then(|&ts| DateTime::from_timestamp(ts, 0));
+                let queue_position =
+                    ranked
+                        .iter()
+                        .position(|&id| id == job_id)
+                        .map(|idx| QueuePosition {
+                            rank: idx + 1,
+                            total_pending: ranked.len(),
+                            partition: partition.clone(),
+                            partition_cpu_utilization: utilization,
+                        });
+
+                etas.insert(
+                    job_id,
+                    EtaEstimate {
+                        scheduled,
+                        queue_position,
+                    },
+                );
+            }
+        }
+
+        Ok(etas)
     }
 
     /// Get list of accounts available to the current user
@@ -1164,6 +1356,31 @@ pub fn shorten_node_list(node_list: &str, prefix: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_parse_squeue_start_time_interprets_as_local_not_utc() {
+        use chrono::TimeZone;
+
+        let raw = "2026-07-09T00:32:27";
+        let ts = SlurmInterface::parse_squeue_start_time(raw).unwrap();
+
+        // The parsed timestamp must correspond to the given wall-clock time in the
+        // *local* timezone, not UTC - squeue's %S format has no timezone info and
+        // reports local time. A regression here previously double-applied the
+        // local offset (once by mislabeling the naive time as UTC, again when
+        // converting back to Local for display), corrupting both the displayed
+        // time and the "time remaining" countdown.
+        let naive = chrono::NaiveDateTime::parse_from_str(raw, "%Y-%m-%dT%H:%M:%S").unwrap();
+        let expected = chrono::Local.from_local_datetime(&naive).unwrap();
+        assert_eq!(ts, expected.timestamp());
+    }
+
+    #[test]
+    fn test_parse_squeue_start_time_unknown_values() {
+        assert_eq!(SlurmInterface::parse_squeue_start_time(""), None);
+        assert_eq!(SlurmInterface::parse_squeue_start_time("N/A"), None);
+        assert_eq!(SlurmInterface::parse_squeue_start_time("Unknown"), None);
+    }
 
     #[test]
     fn test_slurm_version_from_str_standard() {
